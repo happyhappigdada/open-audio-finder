@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "seedVersion": "2026.12.27",
+  "generatedAt": "2026-12-27T09:30:00Z",
+  "count": 7844,
+  "sizeBytes": 550504,
+  "sha256": "67cda3490050d47a410cc678aa661e7251e2fad48e84f31f818ce5c6a4fbabd5",
+  "downloadUrl": "https://raw.githubusercontent.com/happyhappigdada/open-audio-finder/main/src/open_audio_finder/data/seed_catalog.json.gz",
+  "minCliVersion": "0.2.0"
+}

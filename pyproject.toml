@@ -1,0 +1,51 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "open-audio-finder"
+version = "0.2.0"
+description = "High-recall Python CLI for discovering verified full-length public web audio streams via open catalogs and Scrapling, with strict anti-cover/relevance filtering and #EXTM3U / .m3u8 playlist publishing."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [
+  { name = "happyhappigdada", email = "373728420+happyhappigdada@users.noreply.github.com" },
+]
+keywords = [
+  "audio",
+  "music-search",
+  "playlist",
+  "m3u8",
+  "scrapling",
+  "web-crawler",
+  "internet-archive",
+  "webdav",
+  "cli",
+]
+dependencies = [
+  "httpx[http2]>=0.27.0",
+  "scrapling[fetchers]>=0.3.0",
+  "curl-cffi>=0.7.0",
+]
+
+[project.optional-dependencies]
+dynamic = [
+  "playwright>=1.49.0",
+]
+dev = [
+  "pytest>=8.3.0",
+  "pytest-asyncio>=0.24.0",
+]
+
+[project.scripts]
+open-audio-finder = "open_audio_finder.cli:main"
+oaf = "open_audio_finder.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/open_audio_finder"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
