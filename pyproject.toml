@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "open-audio-finder"
-version = "0.2.0"
+version = "0.2.1"
 description = "High-recall Python CLI for discovering verified full-length public web audio streams via open catalogs and Scrapling, with strict anti-cover/relevance filtering and #EXTM3U / .m3u8 playlist publishing."
 readme = "README.md"
 license = { file = "LICENSE" }

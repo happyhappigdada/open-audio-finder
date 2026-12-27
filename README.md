@@ -5,7 +5,8 @@ High-recall Python CLI for discovering **verified, full-length, original playabl
 Powered by:
 - **Multi-script Music Search Intelligence** — CJK/Traditional-Simplified/Kana normalization, 1980–2025 multilingual alias resolution (CN/JP/KR/US/LATAM), strict anti-cover / anti-remix / anti-preview / anti-artist-mismatch dual-axis scoring.
 - **Scrapling Chrome TLS/HTTP2 Fetching & Direct Public Catalogs** — bypasses stale TLS fingerprints cleanly across open catalogs (`musify.club`, `gequbao.com`, `musictrove.cn`, Internet Archive, Audius, HearThis.at, Wikimedia Commons, Radio Browser) + optional persistent Playwright network audio sniffing (`DynamicAudioSniffer`).
-- **Compliance Guardrail** — strictly skips CAPTCHAs, Cloudflare Turnstile, anti-bot gates, and commercial streaming paywalls without attempting bypass.
+- **Scrapling StealthyFetcher 挑战回退** — 常规 `AsyncFetcher` 遇到 Cloudflare Turnstile / CAPTCHA / WAF 验证页时，自动改用 Chromium 版 `StealthyFetcher`（`solve_cloudflare=True`）重试同一页面；普通 200 页面仍走高速 TLS 抓取，不会启动浏览器。
+- **Compliance Guardrail** — 仍会跳过登录墙、付费墙与商业流媒体订阅内容，仅抓取公开可访问的页面。
 - **Versioned Seed Catalog & Self-Updating CLI** — ships with a bundled offline seed catalog (`7,800+` verified tracks) and supports one-command CLI self-update (`open-audio-finder update`) and independent seed updates (`open-audio-finder seed update`).
 
 ---
@@ -57,7 +58,7 @@ oaf --version
 输出会同时显示 **CLI 程序版本**、**当前生效的 Seed 种子库版本与曲目数** 以及运行环境：
 
 ```text
-open-audio-finder  v0.2.0 (uv-tool, Python 3.12.16, Darwin arm64)
+open-audio-finder  v0.2.1 (uv-tool, Python 3.12.16, Darwin arm64)
 seed catalog       v2026.12.27 (bundled, 7844 tracks)
 seed path          /.../open_audio_finder/data/seed_catalog.json.gz
 dynamic sniffer    available (Playwright)
@@ -207,6 +208,27 @@ open-audio-finder seed build \
 
 ---
 
+## Cloudflare Turnstile / CAPTCHA 回退（Scrapling StealthyFetcher）
+
+`search` / `build` / `crawl` 默认开启自动回退：只有 `AsyncFetcher` 收到 CAPTCHA/Turnstile、JS 浏览器校验页（或 HTTP `403`/`429`/`503`）时，才通过 Scrapling 的 `StealthyFetcher` 重新抓取该页面并启用 `solve_cloudflare=True`；普通页面不会启动浏览器。同一主机连续失败 2 次会进入 180 秒冷却，避免反复启动浏览器。
+
+```bash
+# 强制开启回退（覆盖 OAF_STEALTH=0）
+oaf search -q "陈奕迅 陀飞轮" --stealth
+
+# 完全关闭回退，仅使用高速 AsyncFetcher
+oaf search -q "陈奕迅 陀飞轮" --no-stealth
+
+# 浏览器依赖（二选一）
+# 1) 已安装 Google Chrome：自动检测并优先使用系统 Chrome
+# 2) 没有系统 Chrome：安装 Scrapling 自带 Chromium
+scrapling install
+```
+
+`search` 结果 JSON 中的 `stealthPagesFetched` 与 `crawl`/`build` 输出中的同名字段会显示本次通过 StealthyFetcher 成功抓取的页面数。
+
+---
+
 ## 可选环境变量配置
 
 | 环境变量 | 说明 |
@@ -216,6 +238,14 @@ open-audio-finder seed build \
 | `OAF_SEED_MANIFEST_URL` | 自定义默认 `seed-manifest.json` 更新地址 |
 | `OAF_SEED_PATH` | 强制指定本地某个 `.json.gz` 种子库路径 |
 | `OAF_DATA_DIR` | 自定义用户数据目录（默认 macOS/Linux 为 `~/.local/share/open-audio-finder`，Windows 为 `%LOCALAPPDATA%\open-audio-finder`） |
+| `OAF_STEALTH` | `0`/`1` 控制 StealthyFetcher 回退总开关（默认开启） |
+| `OAF_STEALTH_SOLVE_CLOUDFLARE` | `0` 时仅用 stealth 浏览器、不启用 Cloudflare 求解器（默认开启） |
+| `OAF_STEALTH_TIMEOUT_MS` | StealthyFetcher 单页超时（毫秒，默认 `60000`） |
+| `OAF_STEALTH_WAIT_MS` | 页面加载后的额外等待（毫秒，默认 `800`） |
+| `OAF_STEALTH_REAL_CHROME` | `0`/`1` 强制关闭/开启系统 Chrome 检测 |
+| `OAF_STEALTH_HEADLESS` | `0` 时显示浏览器窗口（默认无头运行） |
+| `OAF_STEALTH_COOLDOWN_SEC` | 同一主机失败后的冷却秒数（默认 `180`） |
+| `OAF_STEALTH_PROXY` | 仅用于 StealthyFetcher 的代理 URL（如 `http://127.0.0.1:9674`；未设置时回退到标准 `HTTPS_PROXY`/`HTTP_PROXY`） |
 
 ---
 

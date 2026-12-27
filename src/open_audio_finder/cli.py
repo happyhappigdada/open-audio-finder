@@ -17,6 +17,7 @@ from .engine import discover_and_verify
 from .intelligence import rank_and_deduplicate_tracks
 from .playlist import format_m3u8, parse_m3u8, upload_webdav
 from .prober import probe_stream, probe_tracks
+from .stealth import StealthFetcherBridge
 from .updater import (
     build_seed_release_bundle,
     fetch_latest_cli_version,
@@ -34,6 +35,24 @@ def _format_one_line_version() -> str:
     return (
         f"open-audio-finder {info['version']} "
         f"(seed {s['seedVersion']} [{s['source']}, {s['count']} tracks], Python {info['pythonVersion']})"
+    )
+
+
+def _add_stealth_flags(parser: argparse.ArgumentParser) -> None:
+    """Add the tri-state --stealth / --no-stealth switch (default: env OAF_STEALTH)."""
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--stealth",
+        dest="stealth",
+        action="store_true",
+        default=None,
+        help="Enable Scrapling StealthyFetcher fallback for Cloudflare/CAPTCHA pages",
+    )
+    group.add_argument(
+        "--no-stealth",
+        dest="stealth",
+        action="store_false",
+        help="Disable Scrapling StealthyFetcher fallback",
     )
 
 
@@ -57,6 +76,7 @@ def _build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-probe", action="store_true")
     s.add_argument("--no-web-crawl", action="store_true")
     s.add_argument("--no-dynamic", action="store_true", help="Disable Playwright dynamic network audio sniffing")
+    _add_stealth_flags(s)
     s.add_argument("--allow-previews", action="store_true")
     s.add_argument("--allow-covers", action="store_true")
 
@@ -76,6 +96,7 @@ def _build_parser() -> argparse.ArgumentParser:
     b.add_argument("--no-probe", action="store_true")
     b.add_argument("--no-web-crawl", action="store_true")
     b.add_argument("--no-dynamic", action="store_true")
+    _add_stealth_flags(b)
     b.add_argument("--webdav-url", default="", help="Optional WebDAV base URL to upload the playlist")
     b.add_argument("--webdav-folder", default="playlists")
     b.add_argument("--webdav-user", default="")
@@ -90,6 +111,7 @@ def _build_parser() -> argparse.ArgumentParser:
     c.add_argument("--max-pages", type=int, default=16)
     c.add_argument("--limit", type=int, default=8)
     c.add_argument("--no-dynamic", action="store_true")
+    _add_stealth_flags(c)
 
     # probe
     pr = sub.add_parser("probe", help="Verify playability of one or more audio URLs via HEAD/Range")
@@ -121,6 +143,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sd_bld.add_argument("--per-query-limit", type=int, default=5)
     sd_bld.add_argument("--concurrency", type=int, default=2)
     sd_bld.add_argument("--no-dynamic", action="store_true")
+    _add_stealth_flags(sd_bld)
     sd_bld.add_argument("--no-merge", action="store_true", help="Do not merge existing seed catalog entries")
     sd_bld.add_argument("--seed-version", default="", help="Override seed version string (default: YYYY.MM.DD)")
     sd_bld.add_argument("--download-url", default="", help="Download URL recorded in seed-manifest.json")
@@ -155,6 +178,7 @@ async def _collect_live_rows_from_queries(
     per_query_limit: int = 5,
     concurrency: int = 2,
     enable_dynamic: bool = True,
+    stealth: StealthFetcherBridge | None = None,
 ) -> list[dict[str, Any]]:
     raw = queries_file.read_text(encoding="utf-8").strip()
     queries: list[tuple[str, str]] = []
@@ -191,6 +215,7 @@ async def _collect_live_rows_from_queries(
                     enable_web_crawl=True,
                     enable_dynamic_sniff=enable_dynamic,
                     sniffer=sniffer,
+                    stealth=stealth,
                 )
                 for t in res.tracks:
                     if t.verified_playable:
@@ -292,12 +317,14 @@ async def _run(args: argparse.Namespace) -> int:
 
         if args.seed_action == "build":
             extra_rows: list[dict[str, Any]] = []
+            stealth_bridge = StealthFetcherBridge(enabled=args.stealth)
             if args.queries_file:
                 extra_rows = await _collect_live_rows_from_queries(
                     Path(args.queries_file).expanduser().resolve(),
                     per_query_limit=args.per_query_limit,
                     concurrency=args.concurrency,
                     enable_dynamic=not args.no_dynamic,
+                    stealth=stealth_bridge,
                 )
             res = build_seed_release_bundle(
                 out_dir=Path(args.out_dir).expanduser().resolve(),
@@ -356,24 +383,27 @@ async def _run(args: argparse.Namespace) -> int:
             max_hops=args.max_hops,
             allow_previews=args.allow_previews,
             allow_covers=args.allow_covers,
+            stealth=StealthFetcherBridge(enabled=args.stealth),
         )
         print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2))
         return 0
 
     if args.command == "crawl":
         seed_list: list = list(args.seed or [])
+        stealth_bridge = StealthFetcherBridge(enabled=args.stealth)
         if args.seeds_file:
             raw_seeds = json.loads(Path(args.seeds_file).read_text(encoding="utf-8"))
             if isinstance(raw_seeds, list):
                 seed_list.extend(raw_seeds)
         if not seed_list:
-            seed_list = await search_web_audio_seeds(args.query, max_seeds=12)
+            seed_list = await search_web_audio_seeds(args.query, max_seeds=12, stealth=stealth_bridge)
         cands, pages, dyn = await crawl_web_audio_pages(
             query=args.query,
             seeds=seed_list,
             max_hops=args.max_hops,
             max_pages=args.max_pages,
             enable_dynamic_sniff=not args.no_dynamic,
+            stealth=stealth_bridge,
         )
         verified, probed, rejected = await probe_tracks(cands)
         ranked = rank_and_deduplicate_tracks(verified, args.query, limit=args.limit, require_relevance=False)
@@ -384,6 +414,7 @@ async def _run(args: argparse.Namespace) -> int:
                     "seedCount": len(seed_list),
                     "pagesCrawled": pages,
                     "dynamicPagesSniffed": dyn,
+                    "stealthPagesFetched": stealth_bridge.stats.successes,
                     "rawCandidates": len(cands),
                     "probedCount": probed,
                     "rejectedCount": rejected,
@@ -409,6 +440,7 @@ async def _run(args: argparse.Namespace) -> int:
             trust_seed=args.trust_seed,
             enable_web_crawl=not args.no_web_crawl,
             enable_dynamic_sniff=not args.no_dynamic,
+            stealth=StealthFetcherBridge(enabled=args.stealth),
         )
         is_mzbox = args.mzbox or args.out.endswith(".mzlist.m3u8")
         m3u = format_m3u8(
@@ -444,6 +476,7 @@ async def _run(args: argparse.Namespace) -> int:
                     "seedHits": res.seed_hits,
                     "webCrawlPages": res.web_crawl_pages,
                     "dynamicPagesSniffed": res.dynamic_pages_sniffed,
+                    "stealthPagesFetched": res.stealth_pages_fetched,
                     "probedCount": res.probed_count,
                     "rejectedCount": res.rejected_count,
                     "tracks": [

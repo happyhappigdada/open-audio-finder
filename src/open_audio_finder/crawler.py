@@ -8,8 +8,11 @@ Two-tier architecture:
      one warm browser context to intercept live XHR/Fetch `audio/*` & `.mp3/.m4a/.flac`
      network responses from JS-rendered players.
 
-Compliance guardrail: Strictly detects and skips CAPTCHA, Cloudflare Turnstile,
-anti-bot challenge pages, and commercial streaming paywalls without attempting bypass.
+Challenge handling: when `AsyncFetcher` receives a CAPTCHA / Cloudflare Turnstile /
+anti-bot challenge page (or a WAF 403/429/503), `fetch_with_stealth_fallback` retries
+the same URL through Scrapling's Chromium-based `StealthyFetcher` (with
+`solve_cloudflare=True`).  Commercial streaming paywalls and login walls are still
+skipped — only publicly reachable pages are fetched.
 """
 
 from __future__ import annotations
@@ -26,7 +29,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse
 
 import httpx
 from scrapling.fetchers import AsyncFetcher
@@ -44,6 +47,7 @@ from .intelligence import (
     to_traditional_cjk,
 )
 from .models import Track
+from .stealth import StealthFetcherBridge
 
 # Silence noisy per-request Scrapling INFO logs so CLI JSON stdout stays spotless
 logging.getLogger("scrapling").setLevel(logging.WARNING)
@@ -75,16 +79,22 @@ OG_IMAGE_RE = re.compile(
     re.I,
 )
 CHALLENGE_URL_RE = re.compile(
-    r"(?:qcaptcha|wappass\.baidu\.com|challenge-platform|/cdn-cgi/challenge)",
+    r"(?:qcaptcha|wappass\.baidu\.com|challenge-platform|/cdn-cgi/challenge|__mzverify|/anubis)",
     re.I,
 )
 CHALLENGE_TITLE_RE = re.compile(
-    r"<title[^>]*>\s*(?:just a moment|attention required|verify you are human|captcha|安全验证|人机验证|access denied)",
+    r"<title[^>]*>\s*(?:just a moment|attention required|verify you are human|captcha|"
+    r"security check|checking your browser|please wait|one more step|"
+    r"making sure you'?re not a bot|ddos-?guard|access denied|"
+    r"安全验证|人机验证|请稍候|請稍候|验证中|驗證中|"
+    r"проверка браузера|проверяем браузер)",
     re.I,
 )
 CHALLENGE_BODY_RE = re.compile(
     r"(?:<div[^>]+class=[\"'][^\"']*\b(?:cf-turnstile|g-recaptcha|h-captcha)\b|"
-    r"cdn-cgi/challenge-platform|verify you are human|人机验证|安全验证|antispider|pow_captcha)",
+    r"cdn-cgi/challenge-platform|verify you are human|checking your browser|"
+    r"making sure you'?re not a bot|ddos-?guard|__mzverify|"
+    r"人机验证|安全验证|antispider|pow_captcha)",
     re.I,
 )
 CHALLENGE_RE = CHALLENGE_BODY_RE
@@ -126,6 +136,24 @@ def is_challenge_page(url: str, html_text: str = "") -> bool:
             return False
         return True
     return False
+
+
+STEALTH_TRIGGER_STATUSES = frozenset({403, 429, 503})
+
+
+def should_try_stealth(status: int, url: str, html_text: str = "") -> bool:
+    """Return True when a response deserves a retry through Scrapling's StealthyFetcher.
+
+    Triggers are explicit CAPTCHA/Turnstile challenge pages (including
+    ``qcaptcha``/``challenge-platform`` URLs) and plain WAF status codes.  A
+    normal 200 page never launches the browser.
+    """
+    if is_challenge_page(url, html_text):
+        return True
+    try:
+        return int(status or 0) in STEALTH_TRIGGER_STATUSES
+    except (TypeError, ValueError):
+        return False
 
 
 @dataclass
@@ -181,6 +209,108 @@ def _decode_response_text(resp: Any) -> str:
         except Exception:
             pass
     return utf8
+
+
+async def _stealth_retry(
+    url: str,
+    *,
+    stealth: StealthFetcherBridge | None,
+    headers: dict[str, str] | None = None,
+    proxy: str | None = None,
+) -> Any | None:
+    """Run one StealthyFetcher attempt and reject responses that are still gated."""
+    if stealth is None or not stealth.enabled or stealth.is_host_blocked(url):
+        return None
+    resp = await stealth.fetch(url, headers=headers, proxy=proxy)
+    if resp is None:
+        return None
+    final_url = str(getattr(resp, "url", url) or url)
+    try:
+        status = int(getattr(resp, "status", 0) or 0)
+    except (TypeError, ValueError):
+        status = 0
+    body = _decode_response_text(resp)
+    if not (200 <= status < 300) or not body or is_challenge_page(final_url, body):
+        # The browser path did not clear the gate; cool the host down instead of
+        # launching another browser for every subsequent link on that host.
+        stealth.mark_failure(url)
+        return None
+    stealth.mark_success(url)
+    return resp
+
+
+def _select_stealth_proxy(proxies: dict[str, str] | None) -> str | None:
+    """Map the fast fetcher's proxy config to StealthyFetcher's single ``proxy`` arg.
+
+    ``None`` mirrors AsyncFetcher's default (honor the standard proxy env vars);
+    an explicit empty mapping mirrors the fast direct-connection hosts.
+    """
+    explicit = (os.environ.get("OAF_STEALTH_PROXY") or "").strip()
+    if explicit:
+        return explicit
+    if proxies is not None:
+        return (proxies.get("https") or proxies.get("http") or "").strip() or None
+    for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        value = (os.environ.get(key) or "").strip()
+        if value:
+            return value
+    return None
+
+
+async def fetch_with_stealth_fallback(
+    url: str,
+    *,
+    stealth: StealthFetcherBridge | None = None,
+    params: dict[str, str] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 8.0,
+    retries: int = 1,
+    proxies: dict[str, str] | None = None,
+    impersonate: str = "chrome",
+) -> tuple[Any | None, str, bool]:
+    """GET ``url`` with Scrapling AsyncFetcher, retrying through StealthyFetcher on gates.
+
+    Returns ``(response, decoded_body, used_stealth)``.  ``response`` is None only
+    when the fast request raised before producing a response and no stealth
+    response could be obtained (callers should then skip the page).
+    """
+    resp: Any | None = None
+    body = ""
+    status = 0
+    try:
+        kwargs: dict[str, Any] = {
+            "impersonate": impersonate,
+            "retries": retries,
+            "timeout": timeout,
+        }
+        if params:
+            kwargs["params"] = params
+        if headers:
+            kwargs["headers"] = headers
+        if proxies is not None:
+            kwargs["proxies"] = proxies
+        resp = await AsyncFetcher.get(url, **kwargs)
+        body = _decode_response_text(resp)
+        status = int(getattr(resp, "status", 0) or 0)
+    except Exception:
+        resp = None
+        body = ""
+        status = 0
+
+    final_url = str(getattr(resp, "url", url) or url) if resp is not None else url
+    if not should_try_stealth(status, final_url, body):
+        return resp, body, False
+    if stealth is None or not stealth.enabled:
+        return resp, body, False
+
+    # AsyncFetcher keeps query params separate; the browser needs the full URL.
+    stealth_url = f"{url}{'&' if '?' in url else '?'}{urlencode(params)}" if params else url
+    stealth_resp = await _stealth_retry(
+        stealth_url, stealth=stealth, headers=headers, proxy=_select_stealth_proxy(proxies)
+    )
+    if stealth_resp is None:
+        return resp, body, False
+    return stealth_resp, _decode_response_text(stealth_resp), True
 
 
 def parse_crawl_page_title_artist(html_text: str, fallback: str) -> tuple[str, str]:
@@ -408,6 +538,7 @@ async def search_musify_club(
     queries: Iterable[str],
     *,
     limit: int = 8,
+    stealth: StealthFetcherBridge | None = None,
 ) -> list[Track]:
     """Direct public search on musify.club using Scrapling Chrome TLS + CSS selectors.
     Returns structured Tracks with direct `/track/pl/{id}/{slug}.mp3` stream URLs.
@@ -423,16 +554,14 @@ async def search_musify_club(
 
     async def _one(q: str) -> list[Track]:
         try:
-            resp = await AsyncFetcher.get(
+            resp, body, _ = await fetch_with_stealth_fallback(
                 "https://musify.club/search",
+                stealth=stealth,
                 params={"searchText": q},
-                impersonate="chrome",
-                retries=1,
                 timeout=8.0,
             )
             if getattr(resp, "status", 0) != 200:
                 return []
-            body = _decode_response_text(resp)
             if is_challenge_page(str(getattr(resp, "url", "")), body):
                 return []
 
@@ -495,6 +624,7 @@ async def search_gequbao_cn(
     title_aliases: Iterable[str] = (),
     strict_song_match: bool = False,
     limit: int = 4,
+    stealth: StealthFetcherBridge | None = None,
 ) -> list[Track]:
     """Direct public catalog search on gequbao.com using Scrapling AsyncFetcher (domestic direct).
     Pre-filters search results by artist/title relevance before resolving top `/music/{id}` streams.
@@ -527,16 +657,14 @@ async def search_gequbao_cn(
 
     async def _search_one(kw: str) -> list[tuple[int, str, str]]:
         try:
-            resp = await AsyncFetcher.get(
+            resp, body, _ = await fetch_with_stealth_fallback(
                 f"https://www.gequbao.com/s/{quote(kw, safe='')}",
-                impersonate="chrome",
-                retries=1,
+                stealth=stealth,
                 proxies={"http": "", "https": ""},
                 timeout=7.0,
             )
             if getattr(resp, "status", 0) != 200:
                 return []
-            body = _decode_response_text(resp)
             if is_challenge_page(str(getattr(resp, "url", "")), body):
                 return []
 
@@ -590,16 +718,14 @@ async def search_gequbao_cn(
 
     async def _resolve_page(page_url: str, label: str) -> Track | None:
         try:
-            resp = await AsyncFetcher.get(
+            resp, body, _ = await fetch_with_stealth_fallback(
                 page_url,
-                impersonate="chrome",
-                retries=1,
+                stealth=stealth,
                 proxies={"http": "", "https": ""},
                 timeout=7.5,
             )
             if getattr(resp, "status", 0) != 200:
                 return None
-            body = _decode_response_text(resp)
             if is_challenge_page(page_url, body):
                 return None
             urls, meta = await resolve_gequbao_appdata(page_url, body)
@@ -640,6 +766,7 @@ async def search_music_trove_cn(
     *,
     limit: int = 8,
     strict_song_match: bool = False,
+    stealth: StealthFetcherBridge | None = None,
 ) -> list[WebSeed]:
     clean = to_simplified_cjk(query).strip()
     if not clean:
@@ -656,17 +783,16 @@ async def search_music_trove_cn(
 
     async def _fetch_kw(kw: str) -> str:
         try:
-            resp = await AsyncFetcher.get(
+            resp, body, _ = await fetch_with_stealth_fallback(
                 "https://www.musictrove.cn/search",
+                stealth=stealth,
                 params={"keyWord": kw},
-                impersonate="chrome",
-                retries=1,
                 proxies={"http": "", "https": ""},
                 timeout=7,
             )
             if getattr(resp, "status", 0) != 200:
                 return ""
-            return _decode_response_text(resp)
+            return body
         except Exception:
             return ""
 
@@ -696,7 +822,12 @@ async def search_music_trove_cn(
     return matches[:limit]
 
 
-async def search_byok_api_seeds(query: str, *, max_seeds: int = 12) -> list[WebSeed]:
+async def search_byok_api_seeds(
+    query: str,
+    *,
+    max_seeds: int = 12,
+    stealth: StealthFetcherBridge | None = None,
+) -> list[WebSeed]:
     global _DEAD_LOCAL_SEARXNG_UNTIL
     q = f"{(query or '').strip()} mp3".strip()
     if not q:
@@ -761,15 +892,14 @@ async def search_byok_api_seeds(query: str, *, max_seeds: int = 12) -> list[WebS
                 _DEAD_LOCAL_SEARXNG_UNTIL = time.monotonic() + 300.0
             continue
         try:
-            resp = await AsyncFetcher.get(
+            resp, body, _ = await fetch_with_stealth_fallback(
                 f"{sx_url}/search",
+                stealth=stealth,
                 params={"q": q, "format": "json", "categories": "general"},
-                impersonate="chrome",
-                retries=1,
                 timeout=6.0,
             )
             if getattr(resp, "status", 0) == 200:
-                data = json.loads(_decode_response_text(resp))
+                data = json.loads(body)
                 for r in data.get("results") or []:
                     _push(r.get("url", ""), r.get("title", ""))
                     if len(seeds) >= max_seeds:
@@ -822,12 +952,13 @@ async def search_web_audio_seeds(
     *,
     max_seeds: int = 12,
     sniffer: "DynamicAudioSniffer | None" = None,
+    stealth: StealthFetcherBridge | None = None,
 ) -> list[WebSeed]:
     trimmed = (query or "").strip()
     if not trimmed:
         return []
 
-    api_seeds = await search_byok_api_seeds(trimmed, max_seeds=max_seeds)
+    api_seeds = await search_byok_api_seeds(trimmed, max_seeds=max_seeds, stealth=stealth)
     if len(api_seeds) >= min(max_seeds, 4):
         return api_seeds[:max_seeds]
 
@@ -860,20 +991,17 @@ async def search_web_audio_seeds(
 
     async def _fetch_engine(ep: str, params: dict[str, str], proxies: dict[str, str] | None) -> list[WebSeed]:
         try:
-            kw: dict[str, Any] = {
-                "params": params,
-                "impersonate": "chrome",
-                "retries": 1,
-                "timeout": 7.5,
-                "headers": {"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"},
-            }
-            if proxies is not None:
-                kw["proxies"] = proxies
-            resp = await AsyncFetcher.get(ep, **kw)
-            final_url = str(getattr(resp, "url", ep))
+            resp, body, _ = await fetch_with_stealth_fallback(
+                ep,
+                stealth=stealth,
+                params=params,
+                headers={"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"},
+                timeout=7.5,
+                proxies=proxies,
+            )
+            final_url = str(getattr(resp, "url", ep) or ep)
             if getattr(resp, "status", 0) != 200:
                 return []
-            body = _decode_response_text(resp)
             if not body or is_challenge_page(final_url, body):
                 return []
 
@@ -1147,6 +1275,7 @@ async def crawl_web_audio_pages(
     enable_dynamic_sniff: bool = True,
     max_dynamic_pages: int = 4,
     sniffer: DynamicAudioSniffer | None = None,
+    stealth: StealthFetcherBridge | None = None,
 ) -> tuple[list[Track], int, int]:
     query_tokens = smart_tokenize(query)
     queue: list[tuple[int, int, str, str | None, str]] = []
@@ -1185,21 +1314,17 @@ async def crawl_web_audio_pages(
                 nonlocal pages_crawled, dynamic_sniffed
                 _, depth, url, referer, anchor = item
                 pages_crawled += 1
-                try:
-                    kw: dict[str, Any] = {
-                        "impersonate": "chrome",
-                        "retries": 1,
-                        "timeout": 8.0,
-                        "headers": {
-                            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-                            **({"Referer": referer} if referer else {}),
-                        },
-                    }
-                    proxies = _proxies_for_url(url)
-                    if proxies is not None:
-                        kw["proxies"] = proxies
-                    resp = await AsyncFetcher.get(url, **kw)
-                except Exception:
+                resp, body, used_stealth = await fetch_with_stealth_fallback(
+                    url,
+                    stealth=stealth,
+                    timeout=8.0,
+                    proxies=_proxies_for_url(url),
+                    headers={
+                        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+                        **({"Referer": referer} if referer else {}),
+                    },
+                )
+                if resp is None:
                     return [], [], depth
 
                 final_url = str(getattr(resp, "url", url))
@@ -1229,7 +1354,7 @@ async def crawl_web_audio_pages(
                 if not any(tok in ct for tok in ("html", "xml", "text/")):
                     return [], [], depth
 
-                html_text = _decode_response_text(resp)
+                html_text = body or _decode_response_text(resp)
                 if not html_text or is_challenge_page(final_url, html_text):
                     return [], [], depth
 
@@ -1240,6 +1365,7 @@ async def crawl_web_audio_pages(
                 # Persistent Dynamic Browser Network Sniffer fallback for JS-rendered music player pages!
                 if (
                     not cands
+                    and not used_stealth
                     and active_sniffer is not None
                     and dynamic_sniffed < max_dynamic_pages
                     and depth <= 1

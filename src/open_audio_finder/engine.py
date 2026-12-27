@@ -42,6 +42,7 @@ from .intelligence import (
 )
 from .models import DiscoveryResult, Track
 from .prober import probe_tracks
+from .stealth import StealthFetcherBridge
 
 
 async def discover_and_verify(
@@ -63,10 +64,16 @@ async def discover_and_verify(
     seed_path: Path | None = None,
     sniffer: DynamicAudioSniffer | None = None,
     client: httpx.AsyncClient | None = None,
+    enable_stealth: bool = True,
+    stealth: StealthFetcherBridge | None = None,
 ) -> DiscoveryResult:
     trimmed = (query or "").strip()
     if not trimmed:
         return DiscoveryResult(query="", tracks=[])
+
+    if stealth is None and enable_stealth:
+        stealth = StealthFetcherBridge()
+    stealth_success_before = stealth.stats.successes if stealth is not None else 0
 
     eff_intent = "song" if intent == "auto" else intent
     entities = parse_query_entities(trimmed, eff_intent)
@@ -326,8 +333,13 @@ async def discover_and_verify(
                 title_aliases=discovered_title_aliases,
                 strict_song_match=(eff_intent == "song"),
                 limit=4,
+                stealth=stealth,
             )
-            musify_task = search_musify_club(musify_queries[:2], limit=6) if musify_queries else asyncio.sleep(0, result=[])
+            musify_task = (
+                search_musify_club(musify_queries[:2], limit=6, stealth=stealth)
+                if musify_queries
+                else asyncio.sleep(0, result=[])
+            )
             gqb_tracks, musify_tracks = await asyncio.gather(gqb_task, musify_task)
             direct_catalog_candidates = [*gqb_tracks, *musify_tracks]
             if direct_catalog_candidates:
@@ -366,9 +378,16 @@ async def discover_and_verify(
                             crawl_seed_qs.insert(min(2, len(crawl_seed_qs)), top_q)
 
                 mt_query = detected_artist if (eff_intent == "album" and detected_artist) else trimmed
-                mt_task = search_music_trove_cn(mt_query, limit=6, strict_song_match=(eff_intent == "song"))
+                mt_task = search_music_trove_cn(
+                    mt_query, limit=6, strict_song_match=(eff_intent == "song"), stealth=stealth
+                )
                 web_tasks = [
-                    search_web_audio_seeds(sq, max_seeds=10 if idx == 0 else 6, sniffer=sniffer if (idx == 0 and enable_dynamic_sniff) else None)
+                    search_web_audio_seeds(
+                        sq,
+                        max_seeds=10 if idx == 0 else 6,
+                        sniffer=sniffer if (idx == 0 and enable_dynamic_sniff) else None,
+                        stealth=stealth,
+                    )
                     for idx, sq in enumerate(crawl_seed_qs)
                 ]
                 mt_seeds, *web_batches = await asyncio.gather(mt_task, *web_tasks)
@@ -396,6 +415,7 @@ async def discover_and_verify(
                     max_pages=18,
                     enable_dynamic_sniff=enable_dynamic_sniff,
                     sniffer=sniffer,
+                    stealth=stealth,
                 )
 
         pre_ranked = rank_and_deduplicate_tracks(
@@ -403,6 +423,9 @@ async def discover_and_verify(
             search_queries[0],
             limit=max(limit * 2, 24),
             **rank_kwargs,
+        )
+        stealth_pages_fetched = (
+            max(0, stealth.stats.successes - stealth_success_before) if stealth is not None else 0
         )
 
         if not probe:
@@ -413,6 +436,7 @@ async def discover_and_verify(
                 seed_hits=len(seed_matches),
                 web_crawl_pages=web_crawl_pages,
                 dynamic_pages_sniffed=dynamic_sniffed,
+                stealth_pages_fetched=stealth_pages_fetched,
             )
 
         # Stage D: Live HTTP HEAD / Range audio stream verification
@@ -430,6 +454,7 @@ async def discover_and_verify(
             seed_hits=len(seed_matches),
             web_crawl_pages=web_crawl_pages,
             dynamic_pages_sniffed=dynamic_sniffed,
+            stealth_pages_fetched=stealth_pages_fetched,
             probed_count=probed_count,
             rejected_count=rejected_count,
         )

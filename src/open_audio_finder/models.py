@@ -97,6 +97,7 @@ class DiscoveryResult:
     seed_hits: int = 0
     web_crawl_pages: int = 0
     dynamic_pages_sniffed: int = 0
+    stealth_pages_fetched: int = 0
     probed_count: int = 0
     rejected_count: int = 0
 
@@ -107,6 +108,7 @@ class DiscoveryResult:
             "seedHits": self.seed_hits,
             "webCrawlPages": self.web_crawl_pages,
             "dynamicPagesSniffed": self.dynamic_pages_sniffed,
+            "stealthPagesFetched": self.stealth_pages_fetched,
             "probedCount": self.probed_count,
             "rejectedCount": self.rejected_count,
             "trackCount": len(self.tracks),

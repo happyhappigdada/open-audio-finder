@@ -1,6 +1,6 @@
 """open-audio-finder: High-recall Python CLI for open public audio discovery."""
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 USER_AGENT = f"OpenAudioFinder/{__version__} (+https://github.com/happyhappigdada/open-audio-finder)"
 APP_NAME = "OpenAudioFinder"
 

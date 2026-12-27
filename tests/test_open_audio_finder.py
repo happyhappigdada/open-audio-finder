@@ -210,7 +210,7 @@ def test_versioning_and_seed_release_builder(tmp_path: Path) -> None:
     assert is_newer_version("0.1.9", "0.2.0") is False
 
     ver = get_version_info()
-    assert ver["version"] == "0.2.0"
+    assert ver["version"] == "0.2.1"
     assert ver["seed"]["count"] >= 7000
     assert ver["seed"]["seedVersion"]
 
