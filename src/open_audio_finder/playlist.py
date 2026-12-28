@@ -8,13 +8,26 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import httpx
 
 from . import USER_AGENT
 from .intelligence import canonical_audio_url, sanitize_filename, slugify
 from .models import Track
+
+
+def sanitize_any_filename(raw: str, fallback: str = "file.txt") -> str:
+    base = str(raw or "").strip().split("/")[-1].split("\\")[-1]
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "-", base)
+    cleaned = re.sub(r"\s+", "-", cleaned).lstrip(".")
+    cleaned = re.sub(r"-+", "-", cleaned).strip("-")[:120]
+    return cleaned or fallback
+
+
+def is_loopback_url(url: str) -> bool:
+    host = (urlparse(str(url or "")).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1")
 
 
 def format_m3u8(
@@ -164,10 +177,15 @@ async def upload_webdav(
     password: str = "",
     bearer_token: str = "",
     content_type: str = "audio/x-mpegurl; charset=utf-8",
+    preserve_extension: bool = False,
     client: httpx.AsyncClient | None = None,
 ) -> dict[str, str | int]:
     base = base_url.rstrip("/")
-    clean_file = sanitize_filename(remote_filename)
+    clean_file = (
+        sanitize_any_filename(remote_filename, fallback="file.txt")
+        if preserve_extension
+        else sanitize_filename(remote_filename)
+    )
     segs = [s for s in remote_folder.strip("/").split("/") if s]
     headers: dict[str, str] = {"User-Agent": USER_AGENT}
     if bearer_token:
@@ -177,7 +195,10 @@ async def upload_webdav(
         headers["Authorization"] = f"Basic {token}"
 
     owns = client is None
-    active = client or httpx.AsyncClient(follow_redirects=True, trust_env=True)
+    active = client or httpx.AsyncClient(
+        follow_redirects=True,
+        trust_env=not is_loopback_url(base),
+    )
     try:
         # Recursive MKCOL for nested folders
         acc = ""

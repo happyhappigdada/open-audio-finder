@@ -140,6 +140,31 @@ oaf audit --in old.m3u8 --out healthy.m3u8
 oaf probe "https://archive.org/download/..."
 ```
 
+### 4. MZBox 外援 CLI 与 Agent Skill（`/MZBox/inbox/` ↔ `/outbox/`）
+
+仓库内置 `SKILL.md` 与 `configure` / `inbox` / `write-outbox` / `watch` 子命令，可直接作为 MZBox 外部自定义 CLI 或 Codex / Claude Code / Antigravity 技能使用（零 Token 直连执行）：
+
+```bash
+# 一次性保存 WebDAV 凭据（0600 权限存入 ~/.config/open-audio-finder/config.json）
+open-audio-finder configure \
+  --url http://127.0.0.1:5244/dav \
+  --folder baidu/MZBox/playlists \
+  --user admin --pass "<password>" \
+  --searxng-url http://127.0.0.1:18888
+
+# 单次执行指定 /MZBox/inbox/<requestId>.json 任务并写回 /MZBox/playlists/ 与 /MZBox/outbox/
+open-audio-finder watch --cloud --once --request-id <requestId>
+
+# 或监听本地同步目录 ~/MZBox
+open-audio-finder watch --dir ~/MZBox --once --request-id <requestId>
+```
+
+在 MZBox「外援任务管理 -> 自定义本机命令」中填写命令模板即可无缝替换旧版 CLI：
+
+```text
+open-audio-finder watch --cloud --once --request-id {requestId}
+```
+
 ---
 
 ## 自更新与 Seed 种子库管理

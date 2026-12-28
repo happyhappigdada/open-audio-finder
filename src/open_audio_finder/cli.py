@@ -15,6 +15,16 @@ from .catalogs import load_seed_catalog, search_seed_catalog
 from .crawler import DynamicAudioSniffer, crawl_web_audio_pages, search_web_audio_seeds
 from .engine import discover_and_verify
 from .intelligence import rank_and_deduplicate_tracks
+from .mailbox import (
+    DEFAULT_CONFIG_PATH,
+    list_webdav_inbox_once,
+    load_config,
+    process_local_inbox_once,
+    process_webdav_inbox_once,
+    redact_config,
+    save_config,
+    write_webdav_outbox_receipt,
+)
 from .playlist import format_m3u8, parse_m3u8, upload_webdav
 from .prober import probe_stream, probe_tracks
 from .stealth import StealthFetcherBridge
@@ -168,6 +178,57 @@ def _build_parser() -> argparse.ArgumentParser:
     ver = sub.add_parser("version", help="Print CLI program version and active seed catalog version")
     ver.add_argument("--json", dest="as_json", action="store_true", help="Output structured JSON")
     ver.add_argument("--check-updates", action="store_true", help="Also check GitHub for newer CLI & seed versions")
+
+    # configure
+    cfg = sub.add_parser("configure", help="Save or inspect WebDAV cloud & search backend settings (~/.config/open-audio-finder/config.json)")
+    cfg.add_argument("--url", dest="webdav_url", default="", help="WebDAV base URL (e.g. http://127.0.0.1:5244/dav)")
+    cfg.add_argument("--folder", dest="webdav_folder", default="", help="Remote playlists folder (e.g. baidu/MZBox/playlists)")
+    cfg.add_argument("--user", dest="webdav_user", default="", help="WebDAV username")
+    cfg.add_argument("--pass", dest="webdav_pass", default="", help="WebDAV password")
+    cfg.add_argument("--token", dest="webdav_token", default="", help="WebDAV bearer token")
+    cfg.add_argument("--searxng-url", dest="searxng_url", default="", help="Optional SearXNG base URL")
+    cfg.add_argument("--config", dest="config_path", default="", help="Override config.json path")
+    cfg.add_argument("--show", action="store_true", help="Print current redacted config")
+
+    def _add_webdav_override_flags(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument("--webdav-url", default="", help="Override WebDAV base URL")
+        parser.add_argument("--webdav-folder", default="", help="Override WebDAV remote folder")
+        parser.add_argument("--webdav-user", default="", help="Override WebDAV username")
+        parser.add_argument("--webdav-pass", default="", help="Override WebDAV password")
+        parser.add_argument("--webdav-token", default="", help="Override WebDAV bearer token")
+        parser.add_argument("--config", dest="config_path", default="", help="Override config.json path")
+
+    # inbox
+    ib = sub.add_parser("inbox", help="List pending async tasks in WebDAV <sharedRoot>/inbox/")
+    ib.add_argument("--request-id", default="", help="Filter by specific requestId")
+    ib.add_argument("--include-done", action="store_true", help="Include tasks already marked done in outbox/")
+    _add_webdav_override_flags(ib)
+
+    # write-outbox
+    wo = sub.add_parser("write-outbox", help="Write an async task receipt JSON to WebDAV <sharedRoot>/outbox/<requestId>.json")
+    wo.add_argument("--request-id", required=True)
+    wo.add_argument("--status", default="done", choices=["queued", "running", "done", "partial", "blocked", "error"])
+    wo.add_argument("--playlist-path", default="")
+    wo.add_argument("--track-count", type=int, default=0)
+    wo.add_argument("--message", default="")
+    wo.add_argument("--protocol", default="mzbox.agent.task.v1")
+    _add_webdav_override_flags(wo)
+
+    # watch
+    wt = sub.add_parser("watch", help="Process async /inbox/ -> /playlists/ + /outbox/ helper tasks (WebDAV or local folder)")
+    wt_src = wt.add_mutually_exclusive_group(required=True)
+    wt_src.add_argument("--cloud", action="store_true", help="Watch configured WebDAV mailbox (<sharedRoot>/inbox)")
+    wt_src.add_argument("--dir", dest="watch_dir", default="", help="Watch a local shared root folder containing inbox/outbox/playlists")
+    wt.add_argument("--once", action="store_true", help="Run a single poll pass and exit")
+    wt.add_argument("--interval", type=int, default=5000, help="Polling interval in ms when running continuously (default: 5000)")
+    wt.add_argument("--request-id", default="", help="Process only the matching requestId")
+    wt.add_argument("--seed-only", action="store_true")
+    wt.add_argument("--no-seed", action="store_true")
+    wt.add_argument("--trust-seed", action="store_true")
+    wt.add_argument("--no-web-crawl", action="store_true")
+    wt.add_argument("--no-dynamic", action="store_true")
+    _add_stealth_flags(wt)
+    _add_webdav_override_flags(wt)
 
     return p
 
@@ -503,6 +564,113 @@ async def _run(args: argparse.Namespace) -> int:
             Path(args.out_path).write_text(format_m3u8(name=name, tracks=healthy, profile=args.profile), encoding="utf-8")
         print(json.dumps({"total": len(tracks), "healthy": len(healthy), "deadCount": len(dead), "dead": dead}, ensure_ascii=False, indent=2))
         return 0
+
+    if args.command == "configure":
+        cfg_path = Path(args.config_path).expanduser().resolve() if args.config_path else DEFAULT_CONFIG_PATH
+        cloud_patch: dict[str, Any] = {}
+        if args.webdav_url:
+            cloud_patch["provider"] = "webdav"
+            cloud_patch["baseUrl"] = args.webdav_url.strip()
+        if args.webdav_folder:
+            cloud_patch["remoteFolder"] = args.webdav_folder.strip()
+        if args.webdav_user:
+            cloud_patch["user"] = args.webdav_user.strip()
+        if args.webdav_pass:
+            cloud_patch["pass"] = args.webdav_pass
+        if args.webdav_token:
+            cloud_patch["bearerToken"] = args.webdav_token.strip()
+        search_patch: dict[str, Any] = {}
+        if args.searxng_url:
+            search_patch["searxngUrl"] = args.searxng_url.strip()
+
+        if cloud_patch or search_patch:
+            saved = save_config(cloud=cloud_patch or None, search=search_patch or None, config_path=cfg_path)
+            print(json.dumps({"ok": True, "configPath": str(cfg_path), "config": redact_config(saved)}, ensure_ascii=False, indent=2))
+        else:
+            current = load_config(Path(args.config_path).expanduser().resolve() if args.config_path else None)
+            print(json.dumps({"configPath": str(cfg_path), "config": redact_config(current)}, ensure_ascii=False, indent=2))
+        return 0
+
+    def _extract_webdav_explicit() -> tuple[Path | None, dict[str, str]]:
+        cfg_p = Path(args.config_path).expanduser().resolve() if getattr(args, "config_path", "") else None
+        exp = {
+            k: v
+            for k, v in {
+                "base_url": getattr(args, "webdav_url", ""),
+                "remote_folder": getattr(args, "webdav_folder", ""),
+                "user": getattr(args, "webdav_user", ""),
+                "password": getattr(args, "webdav_pass", ""),
+                "bearer_token": getattr(args, "webdav_token", ""),
+            }.items()
+            if v
+        }
+        return cfg_p, exp
+
+    if args.command == "inbox":
+        cfg_p, exp = _extract_webdav_explicit()
+        listing = await list_webdav_inbox_once(
+            config_path=cfg_p,
+            explicit=exp,
+            request_id=args.request_id,
+            include_done=args.include_done,
+        )
+        print(json.dumps(listing, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "write-outbox":
+        cfg_p, exp = _extract_webdav_explicit()
+        res = await write_webdav_outbox_receipt(
+            request_id=args.request_id,
+            status=args.status,
+            playlist_path=args.playlist_path,
+            track_count=args.track_count,
+            message=args.message,
+            protocol=args.protocol,
+            config_path=cfg_p,
+            explicit=exp,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "watch":
+        cfg_p, exp = _extract_webdav_explicit()
+        stealth_bridge = StealthFetcherBridge(enabled=args.stealth)
+
+        async def _tick() -> list[dict[str, Any]]:
+            if args.cloud:
+                return await process_webdav_inbox_once(
+                    config_path=cfg_p,
+                    explicit=exp,
+                    request_id=args.request_id,
+                    use_seed=not args.no_seed,
+                    seed_only=args.seed_only,
+                    trust_seed=args.trust_seed,
+                    enable_web_crawl=not args.no_web_crawl,
+                    enable_dynamic_sniff=not args.no_dynamic,
+                    stealth=stealth_bridge,
+                )
+            return await process_local_inbox_once(
+                Path(args.watch_dir).expanduser().resolve(),
+                request_id=args.request_id,
+                use_seed=not args.no_seed,
+                seed_only=args.seed_only,
+                trust_seed=args.trust_seed,
+                enable_web_crawl=not args.no_web_crawl,
+                enable_dynamic_sniff=not args.no_dynamic,
+                stealth=stealth_bridge,
+            )
+
+        if args.once:
+            processed = await _tick()
+            print(json.dumps(processed, ensure_ascii=False, indent=2))
+            return 0
+
+        interval_sec = max(1.0, float(args.interval or 5000) / 1000.0)
+        while True:
+            processed = await _tick()
+            if processed:
+                print(json.dumps(processed, ensure_ascii=False, indent=2), flush=True)
+            await asyncio.sleep(interval_sec)
 
     return 1
 
